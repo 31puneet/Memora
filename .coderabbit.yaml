@@ -2,4 +2,5 @@ language: "en-US"
 reviews:
   profile: "chill"
   request_changes_workflow: false
-  auto_review: false
+  auto_review:
+    enabled: false
