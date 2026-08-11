@@ -1,6 +1,5 @@
 use std::str::FromStr;
 
-use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -19,7 +18,12 @@ impl SqliteStorage {
         let options: SqliteConnectOptions =
             uri.parse().map_err(|e: sqlx::Error| MemoraError::Database(e))?;
 
-        let options = options.create_if_missing(true).foreign_keys(true);
+        let options = options
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5));
 
         // In-memory databases are per-connection in SQLite. Limit to 1 connection
         // to ensure all operations share the same database instance.
@@ -46,7 +50,6 @@ fn parse_datetime_opt(s: Option<String>) -> Option<NaiveDateTime> {
     s.map(|s| parse_datetime(&s))
 }
 
-#[async_trait]
 impl StorageBackend for SqliteStorage {
     async fn initialize(&self) -> Result<(), MemoraError> {
         sqlx::migrate!("./migrations")
@@ -254,9 +257,10 @@ impl StorageBackend for SqliteStorage {
             // STEP_INTENT uses INSERT OR IGNORE for idempotent retries.
             // Duplicate intents on retry attempts will be safely ignored.
             let result = sqlx::query(
-                "INSERT OR IGNORE INTO events
+                "INSERT INTO events
                      (workflow_id, step_id, event_type, lease_epoch, payload, attempt)
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (workflow_id, step_id, event_type, attempt) DO NOTHING",
             )
             .bind(&event.workflow_id)
             .bind(&event.step_id)

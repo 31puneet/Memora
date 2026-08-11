@@ -3,14 +3,11 @@ pub mod sqlite;
 #[cfg(test)]
 mod tests;
 
-use async_trait::async_trait;
-
 use crate::error::MemoraError;
 use crate::models::{Event, Snapshot, Workflow, WorkflowStatus};
 
 /// Abstract storage backend defining all database operations.
-/// Uses `async_trait` for dynamic dispatch between SQLite (local) and PostgreSQL (production).
-#[async_trait]
+/// Uses native async traits for dynamic dispatch between SQLite (local) and PostgreSQL (production).
 pub trait StorageBackend: Send + Sync {
     async fn initialize(&self) -> Result<(), MemoraError>;
 
