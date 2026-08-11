@@ -141,7 +141,12 @@ impl StorageBackend for SqliteStorage {
         owner: &str,
         current_epoch: i64,
     ) -> Result<i64, MemoraError> {
-        let new_epoch = current_epoch + 1;
+        let new_epoch = current_epoch.checked_add(1).ok_or_else(|| {
+            MemoraError::LeaseConflict(format!(
+                "Lease epoch overflow for workflow '{}'",
+                workflow_id
+            ))
+        })?;
 
         // Fenced UPDATE: enforces epoch matching and ensures the lease is available or expired
         let result = sqlx::query(
@@ -183,7 +188,8 @@ impl StorageBackend for SqliteStorage {
             "UPDATE workflows
              SET lease_expires_at = datetime('now', '+30 seconds'),
                  updated_at = datetime('now')
-             WHERE workflow_id = ? AND lease_owner = ? AND lease_epoch = ?",
+             WHERE workflow_id = ? AND lease_owner = ? AND lease_epoch = ?
+               AND lease_expires_at > datetime('now')",
         )
         .bind(workflow_id)
         .bind(owner)
@@ -195,23 +201,54 @@ impl StorageBackend for SqliteStorage {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn clear_lease(&self, workflow_id: &str) -> Result<(), MemoraError> {
-        sqlx::query(
+    async fn clear_lease(
+        &self,
+        workflow_id: &str,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<(), MemoraError> {
+        let result = sqlx::query(
             "UPDATE workflows
              SET lease_owner = NULL, lease_expires_at = NULL,
                  updated_at = datetime('now')
-             WHERE workflow_id = ?",
+             WHERE workflow_id = ? AND lease_owner = ? AND lease_epoch = ?",
         )
         .bind(workflow_id)
+        .bind(owner)
+        .bind(epoch)
         .execute(&self.pool)
         .await
         .map_err(MemoraError::Database)?;
+
+        if result.rows_affected() == 0 {
+            return Err(MemoraError::LeaseConflict(format!(
+                "Failed to clear lease for workflow '{}': epoch/owner mismatch",
+                workflow_id
+            )));
+        }
 
         Ok(())
     }
 
     async fn append_event(&self, event: &Event) -> Result<i64, MemoraError> {
         let payload_str = event.payload.as_ref().map(|v| v.to_string());
+
+        let mut tx = self.pool.begin().await.map_err(MemoraError::Database)?;
+
+        // Atomically fence against epoch mismatch before inserting
+        let wf_row = sqlx::query("SELECT lease_epoch FROM workflows WHERE workflow_id = ?")
+            .bind(&event.workflow_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(MemoraError::Database)?;
+
+        let current_epoch: i64 = wf_row.get("lease_epoch");
+        if current_epoch != event.lease_epoch {
+            return Err(MemoraError::LeaseConflict(format!(
+                "Event epoch {} does not match workflow epoch {}",
+                event.lease_epoch, current_epoch
+            )));
+        }
 
         if event.event_type == EventType::StepIntent {
             // STEP_INTENT uses INSERT OR IGNORE for idempotent retries.
@@ -227,12 +264,14 @@ impl StorageBackend for SqliteStorage {
             .bind(event.lease_epoch)
             .bind(&payload_str)
             .bind(event.attempt)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(MemoraError::Database)?;
 
             if result.rows_affected() > 0 {
-                Ok(result.last_insert_rowid())
+                let seq = result.last_insert_rowid();
+                tx.commit().await.map_err(MemoraError::Database)?;
+                Ok(seq)
             } else {
                 let row = sqlx::query(
                     "SELECT sequence_id FROM events
@@ -242,11 +281,13 @@ impl StorageBackend for SqliteStorage {
                 .bind(&event.step_id)
                 .bind(event.event_type.as_str())
                 .bind(event.attempt)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(MemoraError::Database)?;
 
-                Ok(row.get("sequence_id"))
+                let seq = row.get("sequence_id");
+                tx.commit().await.map_err(MemoraError::Database)?;
+                Ok(seq)
             }
         } else {
             let result = sqlx::query(
@@ -260,11 +301,13 @@ impl StorageBackend for SqliteStorage {
             .bind(event.lease_epoch)
             .bind(&payload_str)
             .bind(event.attempt)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(MemoraError::Database)?;
 
-            Ok(result.last_insert_rowid())
+            let seq = result.last_insert_rowid();
+            tx.commit().await.map_err(MemoraError::Database)?;
+            Ok(seq)
         }
     }
 
@@ -304,7 +347,7 @@ impl StorageBackend for SqliteStorage {
                     lease_epoch, payload, attempt, created_at
              FROM events
              WHERE workflow_id = ? AND step_id = ?
-             ORDER BY attempt DESC, sequence_id DESC
+             ORDER BY sequence_id DESC
              LIMIT 1",
         )
         .bind(workflow_id)

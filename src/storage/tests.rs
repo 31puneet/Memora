@@ -36,7 +36,7 @@ fn test_event(workflow_id: &str, step_id: &str, event_type: EventType) -> Event 
         workflow_id: workflow_id.to_string(),
         step_id: step_id.to_string(),
         event_type,
-        lease_epoch: 1,
+        lease_epoch: 0,
         payload: None,
         attempt: 1,
         created_at: NaiveDateTime::default(),
@@ -247,4 +247,35 @@ async fn test_get_events_after_sequence() {
     assert_eq!(after_first.len(), 2);
     assert_eq!(after_first[0].step_id, "step_2");
     assert_eq!(after_first[1].step_id, "step_3");
+}
+
+#[tokio::test]
+async fn test_zombie_worker_append_rejected() {
+    let storage = create_test_storage().await;
+    storage
+        .create_workflow(&test_workflow("wf_zombie", "agent"))
+        .await
+        .unwrap();
+
+    // Worker 1 claims lease (epoch becomes 1)
+    let new_epoch = storage.claim_lease("wf_zombie", "worker_1", 0).await.unwrap();
+    assert_eq!(new_epoch, 1);
+
+    // Worker 1 tries to append event with epoch 1 -> should succeed
+    let mut event = test_event("wf_zombie", "step_1", EventType::StepStarted);
+    event.lease_epoch = 1;
+    storage.append_event(&event).await.unwrap();
+
+    // Worker 1's lease expires or gets cleared
+    storage.clear_lease("wf_zombie", "worker_1", 1).await.unwrap();
+
+    // Worker 2 claims lease (epoch becomes 2)
+    storage.claim_lease("wf_zombie", "worker_2", 1).await.unwrap();
+
+    // Zombie Worker 1 tries to append event with old epoch 1 -> should FAIL
+    let mut zombie_event = test_event("wf_zombie", "step_2", EventType::StepStarted);
+    zombie_event.lease_epoch = 1; // old epoch
+    let result = storage.append_event(&zombie_event).await;
+
+    assert!(matches!(result, Err(MemoraError::LeaseConflict(_))));
 }

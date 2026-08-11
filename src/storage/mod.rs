@@ -41,7 +41,12 @@ pub trait StorageBackend: Send + Sync {
         epoch: i64,
     ) -> Result<bool, MemoraError>;
 
-    async fn clear_lease(&self, workflow_id: &str) -> Result<(), MemoraError>;
+    async fn clear_lease(
+        &self,
+        workflow_id: &str,
+        owner: &str,
+        epoch: i64,
+    ) -> Result<(), MemoraError>;
 
     /// Appends an event to the journal.
     /// `StepIntent` events use ON CONFLICT DO NOTHING for idempotent retries.
